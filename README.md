@@ -1,6 +1,8 @@
 # wrangler-switch (wsw)
 
-一键切换 [wrangler](https://developers.cloudflare.com/workers/wrangler/)(Cloudflare)登录账号的命令行工具 + Iced 图形界面。零依赖(Node 18+;wrangler 本身就要装 Node),支持多账号、账号邮箱自动识别、**OAuth 令牌自动保鲜**(解决登录状态过期)。
+一键切换 [wrangler](https://developers.cloudflare.com/workers/wrangler/)(Cloudflare)登录账号的工具 —— **纯 Rust 重写**:命令行 `wsw` + [GPUI](https://gpui.rs) 桌面端 `wsw-gui`。支持多账号、账号邮箱自动识别、**OAuth 令牌自动保鲜**(解决登录状态过期)。
+
+> 历史版本是 Node 脚本 + Iced 界面,现已整体改写为 Rust 工作区,不再需要本机安装 Node(仍然需要 `wrangler` 本身可用)。
 
 ## 原理
 
@@ -28,7 +30,6 @@ refresh token 被 Cloudflare 拒收的账号只有重新登录能修复。这类
 wsw login <邮箱>     # 浏览器授权后覆盖同名 profile,标记自动清除
 ```
 
-
 想无人值守保鲜,可加一条 Windows 计划任务(每天 9 点):
 
 ```bat
@@ -37,17 +38,38 @@ schtasks /Create /SC DAILY /ST 09:00 /TN "wsw refresh" /TR "cmd /c wsw refresh -
 
 或者直接常开 GUI(见下),它会自动保鲜。
 
-## 图形界面(Iced)
+## 构建与安装
 
-`gui/` 是一个 Rust + [Iced](https://iced.rs) 的图形前端,通过 `wsw list --json` 等命令驱动同一套 CLI 逻辑(不经 shell,固定 `node + 构建时烘焙的脚本绝对路径`):
+需要 Rust 工具链(已验证 rustc 1.96 / Windows MSVC)。
 
 ```bash
-cd gui
-cargo build --release          # 首次编译需要几分钟
-cargo run --release            # 或直接运行 target/release/wsw-gui.exe
+# CLI(wsw)
+cargo build --release                  # 产物:target/release/wsw.exe
+cargo install --path crates/wsw-cli    # 安装到 ~/.cargo/bin(即 PATH 里的 wsw)
+
+# 桌面端(wsw-gui,首次编译 GPUI 依赖需要几分钟)
+cargo build --release -p wsw-gui       # 产物:target/release/wsw-gui.exe
 ```
 
-release 版是纯 GUI 程序(启动无控制台黑窗),并内置程序图标(资源管理器/任务栏/窗口左上角);debug 版保留控制台便于开发。
+release 版 GUI 是纯 GUI 程序(启动无控制台黑窗),并内置程序图标(资源管理器/任务栏);debug 版保留控制台便于开发。
+
+## 目录结构
+
+```
+Cargo.toml                workspace(版本号统一在这里)
+crates/wsw-core/          核心逻辑:路径解析、profile 存储、OAuth 刷新、wrangler 调用
+crates/wsw-cli/           CLI 入口 `wsw`(颜色输出、JSON、交互式选择器)+ 集成测试
+gui/                      GPUI 桌面端 `wsw-gui`
+```
+
+## 图形界面(GPUI)
+
+`gui/` 是基于 [GPUI](https://gpui.rs)(Zed 的 GPU 加速 UI 框架)的桌面前端,直接调用 `wsw-core`,不再经过 Node 子进程:
+
+```bash
+cargo build --release -p wsw-gui
+./target/release/wsw-gui.exe          # 或直接双击
+```
 
 功能:
 
@@ -56,24 +78,25 @@ release 版是纯 GUI 程序(启动无控制台黑窗),并内置程序图标(资
 - **登录新账号**:点按钮 → 浏览器完成 OAuth → 自动按邮箱保存;
 - **自动保鲜**(默认开启):启动时刷新全部令牌,之后每 6 小时一次 —— 挂着窗口就能保证所有账号不再过期。
 
-`wsw-gui --check` 可无窗口自检后端连通性(用于测试)。
+`wsw-gui --check` 可无窗口自检后端连通性(用于测试/脚本):
+
+```
+backend ok:
+{
+  "active": "frank@example.com",
+  ...
+}
+```
 
 ### 修改图标
 
-图标由 `gui/tools/gen_icon.js` 纯代码生成(圆角深色底 + 白/橙双向交换箭头,含 16/32/48/256 多尺寸):
+图标由 `gui/tools/gen_icon.js` 纯代码生成(圆角深色底 + 白/橙双向交换箭头,含 16/32/48/256 多尺寸;脚本仅为图标生成工具,运行它需要 Node):
 
 ```bash
-cd gui && node tools/gen_icon.js && cargo build --release
+cd gui && node tools/gen_icon.js && cd .. && cargo build --release -p wsw-gui
 ```
 
-## 安装
-
-```bash
-cd wranglerswitch
-npm link          # 全局安装,提供 wrangler-switch 和 wsw 两个命令
-```
-
-卸载:`npm unlink -g wrangler-switch` 或 `npm rm -g wrangler-switch`。
+`gui/build.rs` 通过 `winresource` 把 `assets/icon.ico` 嵌入 exe 资源段。
 
 ## 快速开始
 
@@ -95,7 +118,7 @@ profile 默认以**账号邮箱**命名(如 `frank@company.com`),同一邮箱重
 | 命令 | 说明 |
 | --- | --- |
 | `wsw` | 交互式选择账号(↑/↓ 移动、回车切换、数字快捷选择、q 取消),也可以选「登录新账号」 |
-| `wsw list` | 列出所有 profile,`*` 标记当前账号,显示邮箱和 token 过期时间 |
+| `wsw list` | 列出所有 profile,`*` 标记当前账号,显示邮箱和 token 过期时间(`--json` 机器输出) |
 | `wsw refresh [名称]` | **续期 OAuth 令牌**(全部或单个),秒级完成,不动当前登录;`--json` 机器输出 |
 | `wsw use <名称\|编号>` | 切换到指定 profile,如 `wsw use frank@company.com` 或 `wsw use 2`;`--verify` 切完自动跑一次 `wrangler whoami` |
 | `wsw exec <名称> -- <命令>` | **临时**用该账号执行一条命令,结束后自动恢复原登录。例:`wsw exec frank@company.com -- wrangler deploy` |
@@ -106,6 +129,7 @@ profile 默认以**账号邮箱**命名(如 `frank@company.com`),同一邮箱重
 | `wsw delete <名称\|编号>` | 删除 profile(`-y` 跳过确认) |
 | `wsw logout` | 先把当前 token 回写到 profile,再执行 `wrangler logout`(profile 保留) |
 | `wsw path` | 显示凭据文件、profile 目录的实际路径 |
+| `wsw version` / `wsw help` | 版本号 / 帮助 |
 
 ## 注意事项
 
@@ -119,10 +143,17 @@ profile 默认以**账号邮箱**命名(如 `frank@company.com`),同一邮箱重
 ## 开发
 
 ```bash
-node bin/wrangler-switch.js <命令>                           # 直接运行
-npm test                                                     # 集成测试(沙箱目录 + 假 token 服务器)
-XDG_CONFIG_HOME=$(mktemp -d) node bin/wrangler-switch.js …   # 沙箱测试,不碰真实凭据
-WSW_SKIP_WHOAMI=1 …                                          # 跳过保存时的 whoami 邮箱抓取(离线/测试)
-WRANGLER_TOKEN_URL=http://127.0.0.1:… …                      # 指向假 token 服务器测试 refresh
-cd gui && cargo build                                        # 构建 GUI
+cargo test --workspace                       # 单元测试 + CLI 集成测试(沙箱目录 + 假 token 服务器)
+XDG_CONFIG_HOME=$(mktemp -d) cargo run -p wsw-cli -- …   # 沙箱运行,不碰真实凭据
+WSW_SKIP_WHOAMI=1 …                          # 跳过保存时的 whoami 邮箱抓取(离线/测试)
+WRANGLER_TOKEN_URL=http://127.0.0.1:… …      # 指向假 token 服务器测试 refresh
+cargo build --release -p wsw-gui             # 构建 GPUI 桌面端
 ```
+
+环境变量:`XDG_CONFIG_HOME`(状态目录根)、`WSW_SKIP_WHOAMI`、`WRANGLER_TOKEN_URL`、`WRANGLER_CLIENT_ID`、`CLOUDFLARE_API_TOKEN`(wrangler 自身会读取)。
+
+代码约定:
+
+- 平台相关路径与进程调用集中在 `wsw-core` 的 `paths.rs` / `proc.rs`;Windows 上 `wrangler` 通过 `cmd /C` 启动 npm shim。
+- 刷新逻辑在 `crates/wsw-core/src/refresh.rs`,任何改动都要保持「先校验字段、再请求端点、写 `.tmp` → 备份 `.bak` → 原子 rename」的顺序。
+- GUI(`gui/src/main.rs`)只做状态机与渲染,阻塞调用(HTTP/进程)一律丢到 `background_executor`。

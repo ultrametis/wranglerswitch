@@ -1,0 +1,15 @@
+[package]
+name = "wsw-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wsw — command-line switcher for multiple wrangler (Cloudflare) logins"
+
+[[bin]]
+name = "wsw"
+path = "src/main.rs"
+
+[dependencies]
+wsw-core = { path = "../wsw-core" }
+serde_json.workspace = true
+crossterm = "0.28"

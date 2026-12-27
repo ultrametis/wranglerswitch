@@ -1,5 +1,5 @@
+/target/
+node_modules/
 .mimosa/
 **/.mimosa/
-target/
-gui/target/
-.spike-gpui/
+*.tmp

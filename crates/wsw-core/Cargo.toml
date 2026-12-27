@@ -1,0 +1,12 @@
+[package]
+name = "wsw-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core logic for wrangler-switch: multi-account OAuth profile store for wrangler"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "2", default-features = false, features = ["tls"] }
