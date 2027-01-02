@@ -1,16 +1,16 @@
-//! wsw-gui — GPUI desktop front-end for wrangler-switch.
+//! wsw-gui — CPUI desktop front-end for wrangler-switch.
 //!
-//! All profile logic (path resolution, credential swapping, token refresh)
-//! lives in the `wsw-core` crate; this app calls it directly on the
-//! background executor — no shell, no Node subprocess.
+//! Built on CPUI 0.4.3, an immediate-mode GUI rendered entirely on the CPU
+//! (no GPU dependency). All profile logic lives in the `wsw-core` crate and is
+//! called directly on background threads — no shell, no Node subprocess.
 
 // Release builds are pure GUI: no console window is allocated on startup.
 // (`--check` re-attaches the parent console so it can still print.)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use gpui::prelude::*;
-use gpui::*;
-use std::time::Duration;
+use cpui::{App, Bitmap, Color, Options, Style, Theme, Ui};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 use wsw_core::{
     list_data, login, refresh, use_profile, ListData, Paths, ProfileInfo, RefreshOne, SilentUi,
 };
@@ -18,7 +18,11 @@ use wsw_core::{
 /// How often "keep fresh" renews every profile's OAuth tokens while open.
 const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
-fn main() {
+fn logo_bitmap() -> Option<Bitmap> {
+    Bitmap::from_png(include_bytes!("../assets/icon.png")).ok()
+}
+
+fn main() -> std::process::ExitCode {
     // Headless wiring check used by tests/scripts: exercise the backend, no window.
     if std::env::args().any(|a| a == "--check") {
         attach_parent_console();
@@ -26,26 +30,33 @@ fn main() {
             Ok(out) => println!("backend ok:\n{out}"),
             Err(e) => {
                 eprintln!("backend error: {e}");
-                std::process::exit(1);
+                return std::process::ExitCode::FAILURE;
             }
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
 
-    Application::new().run(|cx: &mut gpui::App| {
-        let bounds = WindowBounds::centered(size(px(840.), px(640.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            titlebar: Some(TitlebarOptions {
-                title: Some("wrangler 账号切换".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        cx.open_window(options, |_window, cx| cx.new(WswApp::new))
-            .expect("failed to open window");
-        cx.activate(true);
-    });
+    let light = Theme::light()
+        .with_accent(Color::hex(0x2563eb))
+        .with_radius(8.0);
+    let dark = Theme::dark()
+        .with_accent(Color::hex(0x3b82f6))
+        .with_radius(8.0);
+    let mut options = Options::new("wrangler 账号切换")
+        .size(860, 660)
+        .min_size(620, 440)
+        .centered()
+        .themes(light, dark);
+    if let Some(icon) = logo_bitmap() {
+        options = options.icon(icon);
+    }
+    match cpui::run(options, WswApp::new()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("启动图形界面失败: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -63,10 +74,9 @@ fn attach_parent_console() {
 fn attach_parent_console() {}
 
 // ---------------------------------------------------------------------------
-// Messages & app state
+// Background jobs (plain threads + mpsc; polled once per frame)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
 enum Message {
     Reload,
     Use(String),
@@ -78,7 +88,16 @@ enum Message {
     AutoToggle(bool),
 }
 
+enum JobResult {
+    Loaded(Result<ListData, String>),
+    Used { name: String, res: Result<(), String> },
+    Refreshed(Result<Vec<RefreshOne>, String>),
+    LoggedIn(Result<wsw_core::SaveOutcome, String>),
+    Deleted { name: String, res: Result<(), String> },
+}
+
 struct WswApp {
+    logo: Option<Bitmap>,
     data: Option<ListData>,
     load_error: Option<String>,
     /// "" = idle; otherwise a human label of the running job (disables buttons)
@@ -98,11 +117,14 @@ struct WswApp {
     /// refreshes do not dim the buttons, so a click must be deferred rather
     /// than dropped.
     pending: Option<Message>,
+    job_rx: Option<Receiver<JobResult>>,
+    next_auto: Option<Instant>,
 }
 
 impl WswApp {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let app = WswApp {
+    fn new() -> Self {
+        let mut app = WswApp {
+            logo: logo_bitmap(),
             data: None,
             load_error: None,
             busy: String::new(),
@@ -114,9 +136,10 @@ impl WswApp {
             armed_delete: None,
             did_auto_refresh: false,
             pending: None,
+            job_rx: None,
+            next_auto: Some(Instant::now() + AUTO_REFRESH_INTERVAL),
         };
-        app.spawn_auto_refresh_loop(cx);
-        app.spawn_load(cx);
+        app.start_load();
         app
     }
 
@@ -131,61 +154,106 @@ impl WswApp {
     }
 
     // -----------------------------------------------------------------------
-    // Background work (blocking core calls run on the background executor)
+    // Worker plumbing
     // -----------------------------------------------------------------------
 
-    fn spawn_load(&self, cx: &mut Context<Self>) {
+    fn spawn_job(&mut self, f: impl FnOnce() -> JobResult + Send + 'static) {
+        let (tx, rx) = channel();
+        self.job_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+    }
+
+    fn pump(&mut self) {
+        let Some(rx) = self.job_rx.take() else { return };
+        match rx.try_recv() {
+            Ok(result) => self.on_job(result),
+            Err(TryRecvError::Empty) => self.job_rx = Some(rx),
+            Err(TryRecvError::Disconnected) => {
+                self.busy.clear();
+                self.refreshing = false;
+                self.refresh_label.clear();
+                self.status = "后台任务异常退出".into();
+            }
+        }
+    }
+
+    fn on_job(&mut self, result: JobResult) {
+        match result {
+            JobResult::Loaded(res) => self.on_loaded(res),
+            JobResult::Used { name, res } => {
+                self.busy.clear();
+                self.status = match res {
+                    Ok(()) => format!("已切换到 {name}"),
+                    Err(e) => format!("切换失败：{e}"),
+                };
+                self.start_load();
+            }
+            JobResult::Refreshed(res) => self.on_refreshed(res),
+            JobResult::LoggedIn(res) => {
+                self.busy.clear();
+                self.status = match res {
+                    Ok(out) => {
+                        let email = out
+                            .email
+                            .as_deref()
+                            .filter(|e| *e != out.name)
+                            .map(|e| format!(" <{e}>"))
+                            .unwrap_or_default();
+                        format!("登录成功 — 已保存为 {}{email}", out.name)
+                    }
+                    Err(e) => format!("登录未完成：{e}"),
+                };
+                self.start_load();
+            }
+            JobResult::Deleted { name, res } => {
+                self.busy.clear();
+                self.status = match res {
+                    Ok(()) => format!("已删除 {name}"),
+                    Err(e) => format!("删除失败：{e}"),
+                };
+                self.start_load();
+            }
+        }
+    }
+
+    fn start_load(&mut self) {
         let paths = Paths::resolve();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { list_data(&paths) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(data) => {
-                        let summary = idle_summary(&data);
-                        let has_profiles = !data.profiles.is_empty();
-                        this.data = Some(data);
-                        this.load_error = None;
-                        this.status = summary;
-                        // keep-fresh: renew everything once per launch, without
-                        // flipping the UI into a busy state.
-                        if this.auto && !this.did_auto_refresh && has_profiles {
-                            this.did_auto_refresh = true;
-                            this.refreshing = true;
-                            this.refresh_silent = true;
-                            this.refresh_label.clear();
-                            this.spawn_refresh(None, cx);
-                        }
-                    }
-                    Err(e) => {
-                        this.load_error = Some(e);
-                        this.status.clear();
-                    }
+        self.spawn_job(move || JobResult::Loaded(list_data(&paths)));
+    }
+
+    fn start_refresh(&mut self, target: Option<String>) {
+        let paths = Paths::resolve();
+        self.spawn_job(move || JobResult::Refreshed(refresh(&paths, target.as_deref())));
+    }
+
+    fn on_loaded(&mut self, res: Result<ListData, String>) {
+        match res {
+            Ok(data) => {
+                let summary = idle_summary(&data);
+                let has_profiles = !data.profiles.is_empty();
+                self.data = Some(data);
+                self.load_error = None;
+                self.status = summary;
+                // keep-fresh: renew everything once per launch, without
+                // flipping the UI into a busy state.
+                if self.auto && !self.did_auto_refresh && has_profiles {
+                    self.did_auto_refresh = true;
+                    self.refreshing = true;
+                    self.refresh_silent = true;
+                    self.refresh_label.clear();
+                    self.start_refresh(None);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+            Err(e) => {
+                self.load_error = Some(e);
+                self.status.clear();
+            }
+        }
     }
 
-    fn spawn_refresh(&self, target: Option<String>, cx: &mut Context<Self>) {
-        let paths = Paths::resolve();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { refresh(&paths, target.as_deref()) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.on_refreshed(res, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn on_refreshed(&mut self, res: Result<Vec<RefreshOne>, String>, cx: &mut Context<Self>) {
+    fn on_refreshed(&mut self, res: Result<Vec<RefreshOne>, String>) {
         self.busy.clear();
         self.refreshing = false;
         self.refresh_label.clear();
@@ -235,42 +303,37 @@ impl WswApp {
         // A click made during the silent refresh is honoured now that the
         // credential files are no longer being written.
         if let Some(next) = self.pending.take() {
-            self.dispatch(next, cx);
+            self.dispatch(next);
         }
     }
 
-    fn spawn_auto_refresh_loop(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AUTO_REFRESH_INTERVAL).await;
-                let alive = this
-                    .update(cx, |this, cx| {
-                        if this.auto && !this.is_blocked() {
-                            this.refreshing = true;
-                            this.refresh_silent = true;
-                            this.refresh_label.clear();
-                            this.spawn_refresh(None, cx);
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
+    fn auto_tick(&mut self) {
+        if !self.auto {
+            return;
+        }
+        let Some(at) = self.next_auto else { return };
+        if Instant::now() < at {
+            return;
+        }
+        self.next_auto = Some(Instant::now() + AUTO_REFRESH_INTERVAL);
+        if self.is_blocked() {
+            return;
+        }
+        self.refreshing = true;
+        self.refresh_silent = true;
+        self.refresh_label.clear();
+        self.start_refresh(None);
     }
 
     // -----------------------------------------------------------------------
     // UI actions
     // -----------------------------------------------------------------------
 
-    fn dispatch(&mut self, msg: Message, cx: &mut Context<Self>) {
+    fn dispatch(&mut self, msg: Message) {
         match msg {
             Message::Reload => {
                 self.status = "正在读取账号…".into();
-                self.spawn_load(cx);
+                self.start_load();
             }
             Message::Use(name) => {
                 if self.is_busy() {
@@ -285,22 +348,10 @@ impl WswApp {
                 self.busy = format!("正在切换到 {name}…");
                 let paths = Paths::resolve();
                 let target = name.clone();
-                cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { use_profile(&paths, &target).map(|_| ()) })
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.busy.clear();
-                        this.status = match res {
-                            Ok(()) => format!("已切换到 {name}"),
-                            Err(e) => format!("切换失败：{e}"),
-                        };
-                        this.spawn_load(cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.spawn_job(move || JobResult::Used {
+                    name: target.clone(),
+                    res: use_profile(&paths, &target).map(|_| ()),
+                });
             }
             Message::RefreshAll => {
                 if self.is_busy() {
@@ -317,7 +368,7 @@ impl WswApp {
                 self.refreshing = true;
                 self.refresh_silent = false;
                 self.refresh_label = "正在刷新全部令牌…".into();
-                self.spawn_refresh(None, cx);
+                self.start_refresh(None);
             }
             Message::RefreshOne(name) => {
                 if self.is_busy() {
@@ -332,7 +383,7 @@ impl WswApp {
                 self.refreshing = true;
                 self.refresh_silent = false;
                 self.refresh_label = format!("正在刷新 {name}…");
-                self.spawn_refresh(Some(name), cx);
+                self.start_refresh(Some(name));
             }
             Message::LoginStart => {
                 if self.is_busy() {
@@ -345,33 +396,10 @@ impl WswApp {
                 }
                 self.busy = "正在登录…请完成浏览器授权（最长约 2 分钟）".into();
                 let paths = Paths::resolve();
-                cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let mut ui = SilentUi;
-                            login(&paths, None, &mut ui)
-                        })
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.busy.clear();
-                        this.status = match res {
-                            Ok(out) => {
-                                let email = out
-                                    .email
-                                    .as_deref()
-                                    .filter(|e| *e != out.name)
-                                    .map(|e| format!(" <{e}>"))
-                                    .unwrap_or_default();
-                                format!("登录成功 — 已保存为 {}{email}", out.name)
-                            }
-                            Err(e) => format!("登录未完成：{e}"),
-                        };
-                        this.spawn_load(cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.spawn_job(move || {
+                    let mut ui = SilentUi;
+                    JobResult::LoggedIn(login(&paths, None, &mut ui))
+                });
             }
             Message::DeleteArm(name) => {
                 if self.is_busy() {
@@ -396,29 +424,19 @@ impl WswApp {
                 self.busy = format!("正在删除 {name}…");
                 let paths = Paths::resolve();
                 let target = name.clone();
-                cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let mut ui = SilentUi;
-                            wsw_core::delete_profile(&paths, &target, true, &mut ui)
-                                .map(|_| ())
-                        })
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.busy.clear();
-                        this.status = match res {
-                            Ok(()) => format!("已删除 {name}"),
-                            Err(e) => format!("删除失败：{e}"),
-                        };
-                        this.spawn_load(cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.spawn_job(move || {
+                    let mut ui = SilentUi;
+                    JobResult::Deleted {
+                        name: target.clone(),
+                        res: wsw_core::delete_profile(&paths, &target, true, &mut ui).map(|_| ()),
+                    }
+                });
             }
             Message::AutoToggle(on) => {
                 self.auto = on;
+                if on {
+                    self.next_auto = Some(Instant::now() + AUTO_REFRESH_INTERVAL);
+                }
                 self.status = if on {
                     "自动保鲜已开启：启动时及每 6 小时刷新全部账号令牌".into()
                 } else {
@@ -430,7 +448,7 @@ impl WswApp {
 }
 
 // ---------------------------------------------------------------------------
-// Data helpers (ported from the old Iced app)
+// Data helpers
 // ---------------------------------------------------------------------------
 
 fn idle_summary(data: &ListData) -> String {
@@ -471,102 +489,28 @@ fn apply_refresh(data: &mut Option<ListData>, results: &[RefreshOne]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Palette
-// ---------------------------------------------------------------------------
-
-const COL_BG: u32 = 0x15171c;
-const COL_TEXT: u32 = 0xe6e8ec;
-const COL_DIM: u32 = 0xb3b3b3;
-const COL_OK: u32 = 0x59d980;
-const COL_WARN: u32 = 0xf2bf4d;
-const COL_DANGER: u32 = 0xf26666;
-const COL_CARD: u32 = 0x24262b;
-const COL_CARD_BORDER: u32 = 0x33363d;
-const COL_CARD_ACTIVE: u32 = 0x213d2e;
-const COL_CARD_ACTIVE_BORDER: u32 = 0x3e7f5c;
-const COL_CARD_DANGER: u32 = 0x402424;
-const COL_CARD_DANGER_BORDER: u32 = 0x7a3a3a;
-const COL_PRIMARY: u32 = 0x2f6fde;
-const COL_PRIMARY_HOVER: u32 = 0x3d7ef0;
-const COL_BTN: u32 = 0x2a2f38;
-const COL_BTN_HOVER: u32 = 0x353c48;
-
-fn ui_font() -> &'static str {
-    if cfg!(windows) {
-        "Microsoft YaHei"
-    } else if cfg!(target_os = "macos") {
-        "PingFang SC"
-    } else {
-        "Noto Sans CJK SC"
-    }
-}
-
 #[derive(Clone, Copy)]
-struct BtnPalette {
-    bg: u32,
-    hover: u32,
-    fg: u32,
+enum ExpiryKind {
+    Danger,
+    Warn,
+    Dim,
 }
 
-const BTN_PRIMARY: BtnPalette = BtnPalette {
-    bg: COL_PRIMARY,
-    hover: COL_PRIMARY_HOVER,
-    fg: 0xffffff,
-};
-const BTN_NORMAL: BtnPalette = BtnPalette {
-    bg: COL_BTN,
-    hover: COL_BTN_HOVER,
-    fg: 0xd7dbe2,
-};
-const BTN_DANGER: BtnPalette = BtnPalette {
-    bg: 0xb83a3a,
-    hover: 0xcc4848,
-    fg: 0xffffff,
-};
-const BTN_MUTED: BtnPalette = BtnPalette {
-    bg: 0x232830,
-    hover: 0x232830,
-    fg: 0x8a93a0,
-};
-
-fn button(
-    id: ElementId,
-    label: String,
-    pal: BtnPalette,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let mut el = div()
-        .id(id)
-        .px(px(10.))
-        .py(px(5.))
-        .rounded(px(6.))
-        .bg(rgb(pal.bg))
-        .text_color(rgb(pal.fg))
-        .text_size(px(13.))
-        .child(label);
-    if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(move |s| s.bg(rgb(pal.hover)))
-            .on_click(on_click);
-    } else {
-        el = el.opacity(0.75);
-    }
-    el.into_any_element()
-}
-
-fn expiry_view(p: &ProfileInfo) -> (String, u32) {
-    let (label, color) = if p.needs_login {
-        ("refresh token 已失效 — 请重新登录".to_string(), COL_DANGER)
+fn expiry_view(p: &ProfileInfo) -> (String, ExpiryKind) {
+    let (label, kind) = if p.needs_login {
+        (
+            "refresh token 已失效 — 请重新登录".to_string(),
+            ExpiryKind::Danger,
+        )
     } else {
         match p.expires_in_hours {
-            Some(h) if h < 0 => ("已过期 — 需重新登录".to_string(), COL_DANGER),
-            Some(h) if h < 48 => (format!("{h} 小时后过期"), COL_WARN),
-            Some(h) => (format!("约 {h} 小时后过期"), COL_DIM),
-            None if p.expired == Some(true) => ("已过期 — 需重新登录".to_string(), COL_DANGER),
-            None => ("过期时间未知".to_string(), COL_DIM),
+            Some(h) if h < 0 => ("已过期 — 需重新登录".to_string(), ExpiryKind::Danger),
+            Some(h) if h < 48 => (format!("{h} 小时后过期"), ExpiryKind::Warn),
+            Some(h) => (format!("约 {h} 小时后过期"), ExpiryKind::Dim),
+            None if p.expired == Some(true) => {
+                ("已过期 — 需重新登录".to_string(), ExpiryKind::Danger)
+            }
+            None => ("过期时间未知".to_string(), ExpiryKind::Dim),
         }
     };
     let hint = if p.needs_login {
@@ -583,306 +527,289 @@ fn expiry_view(p: &ProfileInfo) -> (String, u32) {
     } else {
         format!("{label}（{hint}）")
     };
-    (label, color)
+    (label, kind)
 }
 
 // ---------------------------------------------------------------------------
-// Rendering
+// Rendering (immediate mode: rebuilt every frame)
 // ---------------------------------------------------------------------------
 
-impl Render for WswApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+const REPAINT_SOON: Duration = Duration::from_millis(16);
+
+impl WswApp {
+    fn ui_header(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
         let busy = self.is_busy();
-        let header_note = if busy {
+        let note = if busy {
             self.busy.clone()
         } else if self.refreshing && !self.refresh_silent {
             self.refresh_label.clone()
         } else {
             String::new()
         };
-
-        let header = div()
-            .flex()
-            .flex_row()
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(12)
+            .gap(10)
             .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .child("wrangler 账号切换")
-                    .text_size(px(22.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(COL_TEXT)),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .child(header_note)
-                    .text_size(px(12.))
-                    .text_color(rgb(COL_DIM)),
-            );
-
-        let body: AnyElement = match (&self.load_error, &self.data) {
-            (Some(err), _) => div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .child(format!("读取账号失败：{err}"))
-                        .text_color(rgb(COL_DANGER)),
-                )
-                .child(button(
-                    "retry".into(),
-                    "重试".into(),
-                    BTN_NORMAL,
-                    true,
-                    cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.dispatch(Message::Reload, cx);
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element(),
-            (None, Some(data)) if !data.profiles.is_empty() => {
-                let active = data.active.clone();
-                let cards: Vec<AnyElement> = data
-                    .profiles
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| self.profile_card(i, p, active.as_deref(), busy, cx))
-                    .collect();
-                div()
-                    .id("profile-list")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .p(px(2.))
-                    .overflow_y_scroll()
-                    .children(cards)
-                    .into_any_element()
-            }
-            (None, Some(_)) => div()
-                .child("还没有保存任何账号 — 点击下方「登录新账号」开始")
-                .text_size(px(14.))
-                .text_color(rgb(COL_DIM))
-                .into_any_element(),
-            (None, None) => div()
-                .child("加载中…")
-                .text_size(px(14.))
-                .text_color(rgb(COL_DIM))
-                .into_any_element(),
-        };
-
-        let status = div()
-            .child(self.status.clone())
-            .text_size(px(12.))
-            .text_color(rgb(COL_DIM))
-            .whitespace_normal()
-            .w_full();
-
-        let controls = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .child(button(
-                "login-new".into(),
-                "＋ 登录新账号".into(),
-                BTN_PRIMARY,
-                !busy,
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.dispatch(Message::LoginStart, cx);
-                    cx.notify();
-                }),
-            ))
-            .child(button(
-                "refresh-all".into(),
-                "↻ 刷新全部令牌".into(),
-                BTN_NORMAL,
-                !busy,
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.dispatch(Message::RefreshAll, cx);
-                    cx.notify();
-                }),
-            ))
-            .child(
-                div()
-                    .id("auto-toggle")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px(px(6.))
-                    .py(px(4.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(COL_BTN_HOVER)))
-                    .text_size(px(13.))
-                    .text_color(rgb(COL_DIM))
-                    .child(format!(
-                        "{} 自动保鲜（每 6 小时）",
-                        if self.auto { "☑" } else { "☐" }
-                    ))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        let on = !this.auto;
-                        this.dispatch(Message::AutoToggle(on), cx);
-                        cx.notify();
-                    })),
-            )
-            .child(div().flex_1());
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(16.))
-            .bg(rgb(COL_BG))
-            .text_color(rgb(COL_TEXT))
-            .font_family(ui_font())
-            .child(header)
-            .child(body)
-            .child(div().flex().flex_col().gap(px(8.)).child(status).child(controls))
+            .bg(t.surface)
+            .children(|ui| {
+                if let Some(logo) = &self.logo {
+                    ui.image(logo).size(30, 30).alt("wsw logo");
+                }
+                ui.text("wrangler 账号切换")
+                    .text_size(t.font_size_heading + 3.0)
+                    .font_bold();
+                ui.spacer();
+                if !note.is_empty() {
+                    ui.spinner().size(14);
+                    ui.text(note).text_sm().muted();
+                }
+            });
     }
-}
 
-impl WswApp {
-    fn profile_card(
-        &self,
-        index: usize,
+    fn ui_profile_card(
+        &mut self,
+        ui: &mut Ui<'_>,
         p: &ProfileInfo,
         active: Option<&str>,
         busy: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) {
+        let t = ui.theme();
         let is_active = active == Some(p.name.as_str());
         let expired = p.expired.unwrap_or(false);
-        let needs_login = p.needs_login;
-        let name = p.name.clone();
+        let danger = expired || p.needs_login;
 
         let (bg, border) = if is_active {
-            (COL_CARD_ACTIVE, COL_CARD_ACTIVE_BORDER)
-        } else if expired || needs_login {
-            (COL_CARD_DANGER, COL_CARD_DANGER_BORDER)
+            if t.is_dark() {
+                (Color::hex(0x1f3a2c), Color::hex(0x3e7f5c))
+            } else {
+                (Color::hex(0xe6f6ec), Color::hex(0x8fcda8))
+            }
+        } else if danger {
+            if t.is_dark() {
+                (Color::hex(0x3d2424), Color::hex(0x7a3a3a))
+            } else {
+                (Color::hex(0xfdeeee), Color::hex(0xe0a3a3))
+            }
         } else {
-            (COL_CARD, COL_CARD_BORDER)
+            (t.surface, t.border)
         };
 
-        let marker = div()
-            .child(if is_active { "●" } else { "○" })
-            .text_size(px(14.))
-            .text_color(rgb(if is_active { COL_OK } else { COL_DIM }));
-
-        let name_el = div()
-            .child(name.clone())
-            .text_size(px(16.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(COL_TEXT));
-
-        let email_el = div()
-            .child(p.email.clone().unwrap_or_default())
-            .text_size(px(12.))
-            .text_color(rgb(COL_DIM));
-
-        let (expiry_label, expiry_color) = expiry_view(p);
-        let expiry_el = div()
-            .child(expiry_label)
-            .text_size(px(12.))
-            .text_color(rgb(expiry_color));
-
-        let use_btn = if is_active {
-            button(
-                ("use", index).into(),
-                "当前账号".into(),
-                BTN_MUTED,
-                false,
-                |_, _, _| {},
-            )
-        } else {
-            let target = name.clone();
-            button(
-                ("use", index).into(),
-                "切换".into(),
-                BTN_PRIMARY,
-                !busy,
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.dispatch(Message::Use(target.clone()), cx);
-                    cx.notify();
-                }),
-            )
+        let (expiry_label, expiry_kind) = expiry_view(p);
+        let expiry_color = match expiry_kind {
+            ExpiryKind::Danger => t.danger,
+            ExpiryKind::Warn => t.warning,
+            ExpiryKind::Dim => t.muted_foreground,
         };
 
-        let refresh_target = name.clone();
-        let refresh_btn = button(
-            ("refresh-one", index).into(),
-            "刷新令牌".into(),
-            BTN_NORMAL,
-            !busy,
-            cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                this.dispatch(Message::RefreshOne(refresh_target.clone()), cx);
-                cx.notify();
-            }),
-        );
+        ui.container(
+            Style::column()
+                .w_fill()
+                .p(12)
+                .gap(8)
+                .bg(bg)
+                .border(1, border)
+                .rounded(t.radius_lg),
+        )
+        .children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text(if is_active { "●" } else { "○" }).text_color(if is_active {
+                    t.success
+                } else {
+                    t.muted_foreground
+                });
+                ui.text(&p.name).font_bold();
+                if let Some(email) = p.email.as_deref().filter(|e| !e.is_empty()) {
+                    ui.text(email).text_sm().muted();
+                }
+                ui.spacer();
+                ui.text(expiry_label).text_sm().text_color(expiry_color);
+            });
 
-        let armed = self.armed_delete.as_deref() == Some(name.as_str());
-        let delete_btn = if armed {
-            let target = name.clone();
-            button(
-                ("delete-confirm", index).into(),
-                "确认删除？".into(),
-                BTN_DANGER,
-                !busy,
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.dispatch(Message::DeleteConfirm(target.clone()), cx);
-                    cx.notify();
-                }),
-            )
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.spacer();
+                if is_active {
+                    ui.button("当前账号").outline().small().disabled(true);
+                } else if ui
+                    .button("切换")
+                    .primary()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    self.dispatch(Message::Use(p.name.clone()));
+                    ui.request_repaint_after(REPAINT_SOON);
+                }
+                if ui
+                    .button("刷新令牌")
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    self.dispatch(Message::RefreshOne(p.name.clone()));
+                    ui.request_repaint_after(REPAINT_SOON);
+                }
+                let armed = self.armed_delete.as_deref() == Some(p.name.as_str());
+                if armed {
+                    if ui
+                        .button("确认删除？")
+                        .danger()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        self.dispatch(Message::DeleteConfirm(p.name.clone()));
+                        ui.request_repaint_after(REPAINT_SOON);
+                    }
+                } else if ui
+                    .button("删除")
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    self.dispatch(Message::DeleteArm(p.name.clone()));
+                    ui.request_repaint_after(REPAINT_SOON);
+                }
+            });
+        });
+    }
+
+    fn ui_body(&mut self, ui: &mut Ui<'_>) {
+        let load_error = self.load_error.clone();
+        let profiles: Vec<ProfileInfo> = self
+            .data
+            .as_ref()
+            .map(|d| d.profiles.clone())
+            .unwrap_or_default();
+        let active: Option<String> = self.data.as_ref().and_then(|d| d.active.clone());
+        let loaded = self.data.is_some();
+        let busy = self.is_busy();
+
+        if let Some(err) = load_error {
+            ui.column()
+                .w_fill()
+                .h_fill()
+                .px(16)
+                .py(12)
+                .gap(10)
+                .children(|ui| {
+                    ui.alert(format!("读取账号失败：{err}")).danger();
+                    if ui.button("重试").outline().clicked() {
+                        self.dispatch(Message::Reload);
+                        ui.request_repaint_after(REPAINT_SOON);
+                    }
+                });
+        } else if !profiles.is_empty() {
+            ui.scroll().w_fill().h_fill().children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .px(16)
+                    .py(12)
+                    .gap(8)
+                    .children(|ui| {
+                        for p in &profiles {
+                            self.ui_profile_card(ui, p, active.as_deref(), busy);
+                        }
+                    });
+            });
+        } else if !loaded {
+            ui.column()
+                .w_fill()
+                .h_fill()
+                .px(16)
+                .py(12)
+                .children(|ui| {
+                    ui.text("加载中…").muted();
+                });
         } else {
-            let target = name.clone();
-            button(
-                ("delete-arm", index).into(),
-                "删除".into(),
-                BTN_NORMAL,
-                !busy,
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.dispatch(Message::DeleteArm(target.clone()), cx);
-                    cx.notify();
-                }),
-            )
-        };
+            ui.column()
+                .w_fill()
+                .h_fill()
+                .px(16)
+                .py(12)
+                .children(|ui| {
+                    ui.empty("还没有保存任何账号")
+                        .description("点击下方「登录新账号」开始");
+                });
+        }
+    }
 
-        let top = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .child(marker)
-            .child(name_el)
-            .child(email_el)
-            .child(div().flex_1())
-            .child(expiry_el);
+    fn ui_bottom(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let busy = self.is_busy();
+        ui.column()
+            .w_fill()
+            .px(16)
+            .py(12)
+            .gap(8)
+            .bg(t.surface)
+            .children(|ui| {
+                for line in self.status.lines() {
+                    ui.text(line).text_sm().muted().w_fill();
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button("＋ 登录新账号")
+                        .primary()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        self.dispatch(Message::LoginStart);
+                        ui.request_repaint_after(REPAINT_SOON);
+                    }
+                    if ui
+                        .button("↻ 刷新全部令牌")
+                        .outline()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        self.dispatch(Message::RefreshAll);
+                        ui.request_repaint_after(REPAINT_SOON);
+                    }
+                    if ui
+                        .checkbox(&mut self.auto, "自动保鲜（每 6 小时）")
+                        .changed()
+                    {
+                        let on = self.auto;
+                        self.dispatch(Message::AutoToggle(on));
+                        ui.request_repaint_after(REPAINT_SOON);
+                    }
+                    ui.spacer();
+                });
+            });
+    }
 
-        let actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .child(div().flex_1())
-            .child(use_btn)
-            .child(refresh_btn)
-            .child(delete_btn);
+    fn schedule_repaint(&self, ui: &mut Ui<'_>) {
+        if self.job_rx.is_some() {
+            ui.request_repaint_after(Duration::from_millis(80));
+        }
+        if self.auto {
+            if let Some(at) = self.next_auto {
+                let wait = at.saturating_duration_since(Instant::now());
+                ui.request_repaint_after(wait.max(Duration::from_millis(50)));
+            }
+        }
+    }
+}
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .p(px(10.))
-            .rounded(px(8.))
-            .bg(rgb(bg))
-            .border_1()
-            .border_color(rgb(border))
-            .child(top)
-            .child(actions)
-            .into_any_element()
+impl App for WswApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.pump();
+        self.auto_tick();
+
+        let t = ui.theme();
+        ui.column().fill().bg(t.background).children(|ui| {
+            self.ui_header(ui);
+            ui.separator();
+            self.ui_body(ui);
+            ui.separator();
+            self.ui_bottom(ui);
+        });
+
+        self.schedule_repaint(ui);
     }
 }

@@ -3,7 +3,7 @@ name = "wsw-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "GPUI desktop front-end for wrangler-switch (wsw) — list / switch / refresh Cloudflare logins"
+description = "CPUI desktop front-end for wrangler-switch (wsw) — list / switch / refresh Cloudflare logins"
 
 [[bin]]
 name = "wsw-gui"
@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 wsw-core = { path = "../crates/wsw-core" }
-gpui = "0.2.2"
+cpui = "0.4.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Console"] }

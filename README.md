@@ -5,7 +5,7 @@
   一键切换多个 wrangler（Cloudflare）登录账号，并自动保鲜 OAuth 令牌。</p>
   <p>
     <img alt="Rust 1.96+" src="https://img.shields.io/badge/Rust-1.96%2B-000000?logo=rust&logoColor=white" />
-    <img alt="GPUI 0.2.2" src="https://img.shields.io/badge/UI-GPUI%200.2.2-24292F" />
+    <img alt="CPUI 0.4.3" src="https://img.shields.io/badge/UI-CPUI%200.4.3-133A39" />
     <img alt="Windows 10 / 11" src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white" />
   </p>
   <p><a href="#中文">简体中文</a> · <a href="#english">English</a></p>
@@ -15,7 +15,7 @@
 
 ## 中文
 
-`wsw`（wrangler-switch）是一个用 Rust 编写的 wrangler 多账号管理工具：命令行 `wsw` + 桌面端 `wsw-gui`（基于 **GPUI 0.2.2**）。wrangler 的 OAuth 凭据只存一份文件，本工具把每个账号保存为一份命名副本（profile）并按需换入换出，切换账号不再需要重新登录。
+`wsw`（wrangler-switch）是一个用 Rust 编写的 wrangler 多账号管理工具：命令行 `wsw` + 桌面端 `wsw-gui`（基于 **CPUI 0.4.3**，纯 CPU 渲染的立即模式 GUI，不依赖 GPU）。wrangler 的 OAuth 凭据只存一份文件，本工具把每个账号保存为一份命名副本（profile）并按需换入换出，切换账号不再需要重新登录。
 
 ### 功能特性
 
@@ -130,8 +130,8 @@ wranglerswitch/
 │  └─ wsw-cli/               `wsw` 命令行
 │     ├─ src/main.rs         参数解析、彩色输出、交互选择器（crossterm）
 │     └─ tests/cli.rs        沙箱集成测试（假 token 服务器）
-├─ gui/                      `wsw-gui` 桌面端（GPUI 0.2.2）
-│  ├─ src/main.rs            账号卡片、刷新 / 登录 / 删除、6h 自动保鲜
+├─ gui/                      `wsw-gui` 桌面端（CPUI 0.4.3）
+│  ├─ src/main.rs            立即模式界面、后台任务线程、6h 自动保鲜
 │  ├─ build.rs               嵌入 icon.ico 与版本资源
 │  ├─ assets/                icon.png / icon.ico / icon_32.rgba
 │  └─ tools/gen_icon.js      图标生成脚本（仅生成图标时需要 Node）
@@ -140,17 +140,17 @@ wranglerswitch/
 
 ### 技术栈与测试
 
-- **GPUI 0.2.2**：GPU 加速的 Rust 桌面 UI 框架；视图状态机在 `gui/src/main.rs`，阻塞调用统一放到 `background_executor`。版本锁在 0.2.2（0.3.0 依赖的 `trim_prefix_suffix` 在 rustc 1.96 上仍不稳定）。
+- **CPUI 0.4.3**：纯 CPU 渲染的立即模式 Rust GUI 框架，不依赖 GPU；界面在 `gui/src/main.rs` 中每帧重建，后台任务用 `std::thread` + `mpsc` 回传结果、每帧轮询，`request_repaint_after` 驱动刷新与 6 小时定时。
 - **wsw-core**：`ureq`（rustls）做 HTTPS 刷新，`serde` / `serde_json` 读写元数据，`chrono` 处理时间；TOML 凭据文件采用手写字段扫描与替换，保证除目标字段外字节不变。
 - **wsw-cli**：`crossterm` 实现 TUI 原始模式菜单与按键处理。
-- **gui**：`winresource` 嵌入 `icon.ico`（GPUI 在 Windows 上会自动从 exe 资源 id=1 加载窗口图标）。
+- **gui**：`winresource` 嵌入 `icon.ico` 作为 exe 图标；窗口 / 任务栏图标由 CPUI 直接使用 `assets/icon.png`（`Options::icon`）。
 - 共 15 个测试（7 个单元测试 + 8 个 CLI 集成测试），覆盖 TOML 字段解析/替换、邮箱识别、profile 增删改查、`refresh` 轮换与 `.bak`、`invalid_grant` 标记与修复、临时 5xx 不标记、`exec` 参数转发与恢复等。
 
 ---
 
 ## English
 
-`wsw` (wrangler-switch) is a Rust tool for managing multiple wrangler accounts: a command-line `wsw` plus a desktop app `wsw-gui` built with **GPUI 0.2.2**. wrangler keeps its OAuth credentials in a single file; this tool stores a named copy (profile) per account and swaps it into place, so switching accounts never requires logging in again.
+`wsw` (wrangler-switch) is a Rust tool for managing multiple wrangler accounts: a command-line `wsw` plus a desktop app `wsw-gui` built with **CPUI 0.4.3**, an immediate-mode GUI rendered entirely on the CPU with no GPU dependency. wrangler keeps its OAuth credentials in a single file; this tool stores a named copy (profile) per account and swaps it into place, so switching accounts never requires logging in again.
 
 ### Highlights
 
@@ -265,8 +265,8 @@ wranglerswitch/
 │  └─ wsw-cli/               the `wsw` command
 │     ├─ src/main.rs         argument parsing, coloured output, picker (crossterm)
 │     └─ tests/cli.rs        sandboxed integration tests (fake token server)
-├─ gui/                      `wsw-gui` desktop app (GPUI 0.2.2)
-│  ├─ src/main.rs            account cards, refresh / login / delete, 6h keep-fresh
+├─ gui/                      `wsw-gui` desktop app (CPUI 0.4.3)
+│  ├─ src/main.rs            immediate-mode UI, worker threads, 6h keep-fresh
 │  ├─ build.rs               embeds icon.ico and version resources
 │  ├─ assets/                icon.png / icon.ico / icon_32.rgba
 │  └─ tools/gen_icon.js      icon generator (only needed to regenerate icons)
@@ -275,8 +275,8 @@ wranglerswitch/
 
 ### Tech stack and testing
 
-- **GPUI 0.2.2**: GPU-accelerated Rust desktop UI framework; the view state machine lives in `gui/src/main.rs`, and blocking work runs on the `background_executor`. Pinned to 0.2.2 because 0.3.0 relies on `trim_prefix_suffix`, still unstable on rustc 1.96.
+- **CPUI 0.4.3**: an immediate-mode Rust GUI framework rendered entirely on the CPU with no GPU dependency; the interface is rebuilt every frame in `gui/src/main.rs`, background jobs report back through `std::thread` + `mpsc` and are polled each frame, and `request_repaint_after` drives refreshes and the 6-hour timer.
 - **wsw-core**: `ureq` (rustls) for HTTPS refresh, `serde` / `serde_json` for metadata, `chrono` for timestamps; TOML credential files are edited with a byte-preserving hand-written field scanner.
 - **wsw-cli**: `crossterm` drives the raw-mode TUI menu and key handling.
-- **gui**: `winresource` embeds `icon.ico` (GPUI loads the window icon from exe resource id 1 on Windows automatically).
+- **gui**: `winresource` embeds `icon.ico` as the executable icon; CPUI uses `assets/icon.png` directly for the window / taskbar icon (`Options::icon`).
 - 15 tests (7 unit + 8 CLI integration) cover TOML parsing/replacement, e-mail detection, profile CRUD, refresh rotation and `.bak`, `invalid_grant` marking and repair, transient 5xx handling, and `exec` argument forwarding and restoration.

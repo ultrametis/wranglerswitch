@@ -1,4 +1,4 @@
-//! High-level operations shared by the CLI and the GPUI app.
+//! High-level operations shared by the CLI and the desktop app.
 
 use crate::auth::Auth;
 use crate::paths::Paths;
