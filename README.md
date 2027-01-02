@@ -1,159 +1,282 @@
-# wrangler-switch (wsw)
+<div align="center">
+  <img src="gui/assets/icon.png" width="120" alt="wsw logo" />
+  <h1>wsw</h1>
+  <p><strong>Switch between multiple wrangler (Cloudflare) logins in one click.</strong><br />
+  一键切换多个 wrangler（Cloudflare）登录账号，并自动保鲜 OAuth 令牌。</p>
+  <p>
+    <img alt="Rust 1.96+" src="https://img.shields.io/badge/Rust-1.96%2B-000000?logo=rust&logoColor=white" />
+    <img alt="GPUI 0.2.2" src="https://img.shields.io/badge/UI-GPUI%200.2.2-24292F" />
+    <img alt="Windows 10 / 11" src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white" />
+  </p>
+  <p><a href="#中文">简体中文</a> · <a href="#english">English</a></p>
+</div>
 
-一键切换 [wrangler](https://developers.cloudflare.com/workers/wrangler/)(Cloudflare)登录账号的工具 —— **纯 Rust 重写**:命令行 `wsw` + [GPUI](https://gpui.rs) 桌面端 `wsw-gui`。支持多账号、账号邮箱自动识别、**OAuth 令牌自动保鲜**(解决登录状态过期)。
+---
 
-> 历史版本是 Node 脚本 + Iced 界面,现已整体改写为 Rust 工作区,不再需要本机安装 Node(仍然需要 `wrangler` 本身可用)。
+## 中文
 
-## 原理
+`wsw`（wrangler-switch）是一个用 Rust 编写的 wrangler 多账号管理工具：命令行 `wsw` + 桌面端 `wsw-gui`（基于 **GPUI 0.2.2**）。wrangler 的 OAuth 凭据只存一份文件，本工具把每个账号保存为一份命名副本（profile）并按需换入换出，切换账号不再需要重新登录。
 
-wrangler 的 OAuth 登录凭据存在一个文件里(Windows:`%APPDATA%\xdg.config\.wrangler\config\default.toml`;macOS/Linux:`~/.config/.wrangler/config/default.toml`;设置了 `XDG_CONFIG_HOME` 时优先用它)。
+### 功能特性
 
-本工具把每个账号的凭据文件保存为一份命名副本(profile),切换账号 = 整文件替换。**切换走之前会把当前文件回写到原 profile**,这样 wrangler 自动轮换过的 refresh token 不会丢,切回来不用重新登录。
+- **多账号 profile**：每个账号的凭据保存为 `profiles/<名称>.toml`，切换账号 = 整文件替换；切换前会把 wrangler 轮换过的最新 token 回写到原 profile，切回来不用重新登录。
+- **自动识别邮箱**：`wsw save` / `wsw login` 通过 `wrangler whoami` 自动按账号邮箱命名 profile（最长 60 秒超时，失败时退回手动命名）。
+- **OAuth 令牌保鲜**：`wsw refresh` 直接向 Cloudflare token 端点续期，不启动 wrangler，每个账号约 1~2 秒；刷新非活跃账号时完全不触碰当前登录，活跃账号同时更新 profile 与 `config/default.toml`。
+- **失效标记 `needsLogin`**：refresh token 被拒收（`invalid_grant`）的账号会被记住，`wsw list` 显示 `re-login required`，切换时直接警告；重新 `wsw login <名称>` 或 `wsw save <名称>` 即自动清除。网络抖动 / 5xx 等临时失败不会误标。
+- **安全写入**：刷新时先校验字段再请求端点；写回顺序固定为「写 `.tmp` → 备份 `.bak` → 原子 rename」，避免刷新成功后凭据丢失。
+- **临时换号执行**：`wsw exec <名称> -- <命令>` 用指定账号执行一条命令，结束后自动恢复原登录，并捕获执行期间被轮换的 token。
+- **其他管理命令**：`list` / `use` / `current` / `rename` / `delete` / `logout` / `path`，`list` 与 `refresh` 支持 `--json` 机器输出。
+- **交互式选择器**：直接运行 `wsw` 进入方向键菜单（↑/↓ 移动、数字快捷选择、回车切换、`q` 取消），也可以选「登录新账号」。
+- **桌面端 `wsw-gui`**：账号卡片列表（邮箱、剩余有效期、当前账号高亮、失效账号标红）；一键切换、单账号刷新、删除二次确认、登录新账号；启动时静默保鲜 + 每 6 小时自动刷新全部令牌；`--check` 可无窗口自检后端。
+- **纯 Rust 运行时**：CLI 与 GUI 共用 `wsw-core`，不再依赖 Node（只有 `wrangler` 自身仍需要 Node.js）。
 
-### 登录状态过期问题的解决:`wsw refresh`
+### 安全边界
 
-wrangler 只在**使用时**刷新**当前**账号的 token,放在一边的 profile 会一直老化,直到 refresh token 被 Cloudflare 拒收(表现为切回旧账号时要求重新登录)。`wsw refresh` 复刻了 wrangler 自己的令牌刷新请求(公开 client_id,无秘密),直接向 `dash.cloudflare.com/oauth2/token` 续期:
+- profile 文件与 wrangler 自己的凭据放在同一目录（`.wrangler/profiles/`），属于真实凭据，不要提交到任何仓库或拷贝给别人。
+- 终端输出只显示 token 前 6 位（`token access…`），不会打印完整凭据。
+- 刷新只向 `https://dash.cloudflare.com/oauth2/token`（可用 `WRANGLER_TOKEN_URL` 覆盖，用于测试）发送公开的 `client_id` 与 `refresh_token`，不含任何客户端密钥。
+- `exec` 期间凭据文件是全局共享的：这段时间内任何终端里的 wrangler 都会使用目标账号，命令结束后自动恢复；请串行执行多条 `exec`。
+- 若环境设置了 `CLOUDFLARE_API_TOKEN`，wrangler 会忽略 OAuth 登录，工具会给出 warning。
 
-- 每个账号约 1~2 秒(不启动 wrangler,`wrangler whoami` 要 20 秒起步);
-- 刷新**非活跃**账号时完全不触碰当前登录;
-- 活跃账号会先同步 wrangler 轮换过的最新 token,再续期,profile 和当前凭据一起更新;
-- 每次写入前自动留 `.bak` 备份;refresh token 已被吊销的账号会明确提示需要重新登录。
+### 环境要求
 
-```bash
-wsw refresh          # 刷新全部 profile
-wsw refresh <邮箱>    # 刷新指定 profile
+- Windows 10 / 11（主要支持与验证平台；代码包含 macOS / Linux 分支，但未实测）
+- Rust 1.96+ 与 Cargo（已验证 rustc 1.96 MSVC 工具链）
+- 已安装并能运行 `wrangler`（由 Node.js / npm 提供）
+- 构建 Windows 图标需要 Windows SDK 的 `rc.exe`
+
+### 构建与测试
+
+```powershell
+git clone https://github.com/ultrametis/wranglerswitch.git
+cd wranglerswitch
+
+cargo build --release                  # CLI → target\release\wsw.exe
+cargo build --release -p wsw-gui       # 桌面端 → target\release\wsw-gui.exe
+cargo test --workspace                 # 单元测试 + CLI 集成测试（沙箱目录 + 假 token 服务器）
+cargo clippy --workspace --all-targets
 ```
 
-refresh token 被 Cloudflare 拒收的账号只有重新登录能修复。这类 profile 会被记住(`needsLogin`),`wsw list` 显示 `re-login required`,切换时也会直接警告 “wrangler will report Not logged in”,而不是只打印一句成功:
+安装 CLI 到 `PATH`：
 
-```bash
-wsw login <邮箱>     # 浏览器授权后覆盖同名 profile,标记自动清除
+```powershell
+cargo install --path crates/wsw-cli    # 安装为 wsw 命令
 ```
 
-想无人值守保鲜,可加一条 Windows 计划任务(每天 9 点):
+### 使用说明
 
-```bat
-schtasks /Create /SC DAILY /ST 09:00 /TN "wsw refresh" /TR "cmd /c wsw refresh --all"
+#### 图形界面
+
+1. 运行 `wsw-gui.exe`。
+2. 首次使用点击 **＋ 登录新账号**，在浏览器完成 OAuth，成功后自动按邮箱保存为 profile。
+3. 在账号卡片上点 **切换** 更换当前账号；点 **刷新令牌** 立即续期；点 **删除** 后需再点 **确认删除？**。
+4. 保持「自动保鲜（每 6 小时）」勾选，启动时与之后每 6 小时会自动刷新全部账号令牌。
+5. 无窗口自检：`wsw-gui.exe --check` 输出后端 `list --json` 结果。
+
+#### 命令行
+
+```powershell
+# 登录多个账号（可重复执行）
+wsw login
+wsw login
+
+# 查看与切换
+wsw list
+wsw use frank@company.com
+wsw use 2
+
+# 续期（全部或单个），以及失效账号修复
+wsw refresh
+wsw refresh --json
+wsw login dead@example.com
+
+# 临时用某账号执行命令，结束后自动恢复
+wsw exec frank@company.com -- wrangler deploy
 ```
-
-或者直接常开 GUI(见下),它会自动保鲜。
-
-## 构建与安装
-
-需要 Rust 工具链(已验证 rustc 1.96 / Windows MSVC)。
-
-```bash
-# CLI(wsw)
-cargo build --release                  # 产物:target/release/wsw.exe
-cargo install --path crates/wsw-cli    # 安装到 ~/.cargo/bin(即 PATH 里的 wsw)
-
-# 桌面端(wsw-gui,首次编译 GPUI 依赖需要几分钟)
-cargo build --release -p wsw-gui       # 产物:target/release/wsw-gui.exe
-```
-
-release 版 GUI 是纯 GUI 程序(启动无控制台黑窗),并内置程序图标(资源管理器/任务栏);debug 版保留控制台便于开发。
-
-## 目录结构
-
-```
-Cargo.toml                workspace(版本号统一在这里)
-crates/wsw-core/          核心逻辑:路径解析、profile 存储、OAuth 刷新、wrangler 调用
-crates/wsw-cli/           CLI 入口 `wsw`(颜色输出、JSON、交互式选择器)+ 集成测试
-gui/                      GPUI 桌面端 `wsw-gui`
-```
-
-## 图形界面(GPUI)
-
-`gui/` 是基于 [GPUI](https://gpui.rs)(Zed 的 GPU 加速 UI 框架)的桌面前端,直接调用 `wsw-core`,不再经过 Node 子进程:
-
-```bash
-cargo build --release -p wsw-gui
-./target/release/wsw-gui.exe          # 或直接双击
-```
-
-功能:
-
-- 账号卡片列表:邮箱、剩余有效期(临期橙色 / 已过期红色)、当前账号高亮;refresh token 失效的账号卡片直接标红提示重新登录;
-- 一键**切换**、单个**刷新令牌**、二次确认**删除**;启动时的静默保鲜期间点击切换不会被丢弃,刷新结束会自动执行;
-- **登录新账号**:点按钮 → 浏览器完成 OAuth → 自动按邮箱保存;
-- **自动保鲜**(默认开启):启动时刷新全部令牌,之后每 6 小时一次 —— 挂着窗口就能保证所有账号不再过期。
-
-`wsw-gui --check` 可无窗口自检后端连通性(用于测试/脚本):
-
-```
-backend ok:
-{
-  "active": "frank@example.com",
-  ...
-}
-```
-
-### 修改图标
-
-图标由 `gui/tools/gen_icon.js` 纯代码生成(圆角深色底 + 白/橙双向交换箭头,含 16/32/48/256 多尺寸;脚本仅为图标生成工具,运行它需要 Node):
-
-```bash
-cd gui && node tools/gen_icon.js && cd .. && cargo build --release -p wsw-gui
-```
-
-`gui/build.rs` 通过 `winresource` 把 `assets/icon.ico` 嵌入 exe 资源段。
-
-## 快速开始
-
-```bash
-# 1. 逐个登录每个账号(可重复多次)
-wsw login      # 浏览器登录 → 工具自动调 whoami 识别账号邮箱,以邮箱作为 profile 名
-wsw login      # 换下一个账号再登录
-
-# 2. 以后切换
-wsw                     # 直接回车:方向键选账号(显示邮箱),一键切换
-wsw use frank@company.com   # 或用邮箱/编号直接切
-wrangler whoami         # 确认当前身份
-```
-
-profile 默认以**账号邮箱**命名(如 `frank@company.com`),同一邮箱重新登录就是更新该 profile,不需要自己起名;想自定义名字也可以:`wsw login myname`。
-
-## 全部命令
 
 | 命令 | 说明 |
 | --- | --- |
-| `wsw` | 交互式选择账号(↑/↓ 移动、回车切换、数字快捷选择、q 取消),也可以选「登录新账号」 |
-| `wsw list` | 列出所有 profile,`*` 标记当前账号,显示邮箱和 token 过期时间(`--json` 机器输出) |
-| `wsw refresh [名称]` | **续期 OAuth 令牌**(全部或单个),秒级完成,不动当前登录;`--json` 机器输出 |
-| `wsw use <名称\|编号>` | 切换到指定 profile,如 `wsw use frank@company.com` 或 `wsw use 2`;`--verify` 切完自动跑一次 `wrangler whoami` |
-| `wsw exec <名称> -- <命令>` | **临时**用该账号执行一条命令,结束后自动恢复原登录。例:`wsw exec frank@company.com -- wrangler deploy` |
-| `wsw save [名称]` | 把当前登录保存为 profile;不带名称时自动按账号邮箱命名 |
-| `wsw login [名称]` | 执行 `wrangler login`,成功后自动按账号邮箱保存为 profile |
-| `wsw current` | 显示当前登录的是哪个 profile、哪个邮箱 |
+| `wsw` | 交互式选择账号（↑/↓ 移动、回车切换、数字快捷选择、`q` 取消） |
+| `wsw list` | 列出所有 profile，`*` 标记当前账号，显示邮箱与 token 过期时间（`--json` 机器输出） |
+| `wsw use <名称\|编号>` | 切换到指定 profile；`--verify` / `-v` 切完自动跑一次 `wrangler whoami` |
+| `wsw refresh [名称]` | 续期 OAuth 令牌（全部或指定账号），`--json` 机器输出 |
+| `wsw exec <名称> -- <命令> [参数...]` | 用该账号执行一条命令，结束后恢复原登录 |
+| `wsw save [名称]` | 把当前登录保存为 profile；不带名称时按账号邮箱命名 |
+| `wsw login [名称]` | 执行 `wrangler login`，成功后自动按邮箱保存为 profile |
+| `wsw current` | 显示当前登录的 profile 与邮箱 |
 | `wsw rename <旧名> <新名>` | 重命名 profile |
-| `wsw delete <名称\|编号>` | 删除 profile(`-y` 跳过确认) |
-| `wsw logout` | 先把当前 token 回写到 profile,再执行 `wrangler logout`(profile 保留) |
-| `wsw path` | 显示凭据文件、profile 目录的实际路径 |
+| `wsw delete <名称\|编号>` | 删除 profile（`-y` / `--yes` 跳过确认） |
+| `wsw logout` | 先把当前 token 回写到 profile，再执行 `wrangler logout`（profile 保留） |
+| `wsw path` | 显示凭据文件、profile 目录与 active 标记的实际路径 |
 | `wsw version` / `wsw help` | 版本号 / 帮助 |
 
-## 注意事项
+退出码：`0` 成功；`1` 出错或 `refresh` 存在失败账号；`exec` 透传子命令退出码；交互模式按 `Ctrl+C` 退出码 `130`。`refresh --json` 即使退出码为 `1` 也会完整输出 JSON 报告。
 
-- **token 自动保鲜**:wrangler 会在 token 过期前自动刷新并改写凭据文件。本工具在每次切换/登出/exec 结束前把最新内容回写进 profile,所以 refresh token 轮换不会导致旧 profile 失效。
-- **识别账号需要一点耐心**:`wsw login` / `wsw save` 自动命名依赖 `wrangler whoami`,它要冷启动 wrangler 并访问 Cloudflare API,通常需要十几到二十秒,慢网络下更久(工具给了 60 秒超时)。识别失败时会退回手动输入名称。
-- **`exec` 是临时全局换人**:执行期间凭据文件被换成目标账号,这段时间内**任何终端**里的 wrangler 都会用它;结束后自动恢复。多条 exec 命令请串行执行,不要并行。
-- **手动 `wrangler login` 之后**:如果你绕过本工具直接跑了 `wrangler login`(登录的是别的账号),当前 profile 标记还指向旧账号,此时切换走会把新账号的凭据误存进旧 profile。登录完请立刻 `wsw save <新名称>` 纠正标记,或始终用 `wsw login` 来登录。
-- **`CLOUDFLARE_API_TOKEN` 环境变量**:设置它时 wrangler 会完全忽略 OAuth 登录文件,工具会给出警告。
-- **安全**:profile 文件里是真实凭据,和 wrangler 自己的凭据文件放在同一目录(`.wrangler/profiles/`),不要提交到任何仓库、不要拷贝给别人。
+### 项目结构
 
-## 开发
-
-```bash
-cargo test --workspace                       # 单元测试 + CLI 集成测试(沙箱目录 + 假 token 服务器)
-XDG_CONFIG_HOME=$(mktemp -d) cargo run -p wsw-cli -- …   # 沙箱运行,不碰真实凭据
-WSW_SKIP_WHOAMI=1 …                          # 跳过保存时的 whoami 邮箱抓取(离线/测试)
-WRANGLER_TOKEN_URL=http://127.0.0.1:… …      # 指向假 token 服务器测试 refresh
-cargo build --release -p wsw-gui             # 构建 GPUI 桌面端
+```text
+wranglerswitch/
+├─ Cargo.toml                workspace：统一版本、依赖
+├─ crates/
+│  ├─ wsw-core/              核心逻辑（不依赖 UI）
+│  │  └─ src/
+│  │     ├─ paths.rs         路径解析（XDG / APPDATA，与 wrangler 一致）
+│  │     ├─ auth.rs          default.toml 字段解析与单字段替换
+│  │     ├─ store.rs         profile 列表、meta.json、active-profile
+│  │     ├─ refresh.rs       OAuth 刷新（ureq + rustls，15s 超时）
+│  │     ├─ proc.rs          wrangler / 外部命令调用（Windows 经 cmd /C）
+│  │     ├─ ops.rs           list / use / save / login / delete / rename / exec…
+│  │     └─ util.rs          时间格式化、名称校验、whoami 输出解析
+│  └─ wsw-cli/               `wsw` 命令行
+│     ├─ src/main.rs         参数解析、彩色输出、交互选择器（crossterm）
+│     └─ tests/cli.rs        沙箱集成测试（假 token 服务器）
+├─ gui/                      `wsw-gui` 桌面端（GPUI 0.2.2）
+│  ├─ src/main.rs            账号卡片、刷新 / 登录 / 删除、6h 自动保鲜
+│  ├─ build.rs               嵌入 icon.ico 与版本资源
+│  ├─ assets/                icon.png / icon.ico / icon_32.rgba
+│  └─ tools/gen_icon.js      图标生成脚本（仅生成图标时需要 Node）
+└─ README.md
 ```
 
-环境变量:`XDG_CONFIG_HOME`(状态目录根)、`WSW_SKIP_WHOAMI`、`WRANGLER_TOKEN_URL`、`WRANGLER_CLIENT_ID`、`CLOUDFLARE_API_TOKEN`(wrangler 自身会读取)。
+### 技术栈与测试
 
-代码约定:
+- **GPUI 0.2.2**：GPU 加速的 Rust 桌面 UI 框架；视图状态机在 `gui/src/main.rs`，阻塞调用统一放到 `background_executor`。版本锁在 0.2.2（0.3.0 依赖的 `trim_prefix_suffix` 在 rustc 1.96 上仍不稳定）。
+- **wsw-core**：`ureq`（rustls）做 HTTPS 刷新，`serde` / `serde_json` 读写元数据，`chrono` 处理时间；TOML 凭据文件采用手写字段扫描与替换，保证除目标字段外字节不变。
+- **wsw-cli**：`crossterm` 实现 TUI 原始模式菜单与按键处理。
+- **gui**：`winresource` 嵌入 `icon.ico`（GPUI 在 Windows 上会自动从 exe 资源 id=1 加载窗口图标）。
+- 共 15 个测试（7 个单元测试 + 8 个 CLI 集成测试），覆盖 TOML 字段解析/替换、邮箱识别、profile 增删改查、`refresh` 轮换与 `.bak`、`invalid_grant` 标记与修复、临时 5xx 不标记、`exec` 参数转发与恢复等。
 
-- 平台相关路径与进程调用集中在 `wsw-core` 的 `paths.rs` / `proc.rs`;Windows 上 `wrangler` 通过 `cmd /C` 启动 npm shim。
-- 刷新逻辑在 `crates/wsw-core/src/refresh.rs`,任何改动都要保持「先校验字段、再请求端点、写 `.tmp` → 备份 `.bak` → 原子 rename」的顺序。
-- GUI(`gui/src/main.rs`)只做状态机与渲染,阻塞调用(HTTP/进程)一律丢到 `background_executor`。
+---
+
+## English
+
+`wsw` (wrangler-switch) is a Rust tool for managing multiple wrangler accounts: a command-line `wsw` plus a desktop app `wsw-gui` built with **GPUI 0.2.2**. wrangler keeps its OAuth credentials in a single file; this tool stores a named copy (profile) per account and swaps it into place, so switching accounts never requires logging in again.
+
+### Highlights
+
+- **Multiple profiles**: each account is saved as `profiles/<name>.toml`; switching replaces the whole credential file. Before switching away, the latest token written by wrangler is written back into the outgoing profile, so rotated refresh tokens are never lost.
+- **Automatic e-mail detection**: `wsw save` / `wsw login` name the profile after the account e-mail via `wrangler whoami` (up to a 60s timeout, falls back to manual naming).
+- **OAuth keep-fresh**: `wsw refresh` renews tokens straight against Cloudflare's token endpoint without spawning wrangler — about 1–2 seconds per account. Inactive profiles never touch the current login; the active profile is updated both in its profile file and in `config/default.toml`.
+- **`needsLogin` flag**: profiles whose refresh token was rejected (`invalid_grant`) are remembered: `wsw list` shows `re-login required` and switching warns up front. A fresh `wsw login <name>` or `wsw save <name>` clears it. Transient failures (network errors, 5xx) never set the flag.
+- **Safe writes**: required fields are validated before calling the token endpoint; writes go `.tmp` → `.bak` → atomic rename, so a successful rotation can never be stranded.
+- **Temporary impersonation**: `wsw exec <name> -- <command>` runs one command as the given profile, restores the previous login afterwards, and captures tokens rotated during the run.
+- **More commands**: `list` / `use` / `current` / `rename` / `delete` / `logout` / `path`, with `--json` output on `list` and `refresh`.
+- **Interactive picker**: run `wsw` with no arguments for an arrow-key menu (↑/↓ move, number quick pick, Enter switch, `q` cancel), including a "login a new account" entry.
+- **Desktop app `wsw-gui`**: account cards (e-mail, time remaining, active highlight, red warning for rejected tokens); one-click switch, per-account refresh, two-step delete confirmation, login; silent keep-fresh at launch and every 6 hours; `--check` runs a headless backend check.
+- **Pure Rust runtime**: the CLI and GUI share `wsw-core`; no Node dependency beyond wrangler itself.
+
+### Safety boundaries
+
+- Profiles live next to wrangler's own credentials (`.wrangler/profiles/`) and contain real tokens — never commit them or copy them around.
+- Terminal output only shows the first 6 characters of a token (`token access…`).
+- Refreshing only sends the public `client_id` and `refresh_token` to `https://dash.cloudflare.com/oauth2/token` (overridable with `WRANGLER_TOKEN_URL` for tests); there is no client secret.
+- During `exec`, the credential file is global: any wrangler invocation in any terminal uses the target account until the command exits and the previous login is restored. Run `exec` commands sequentially.
+- If `CLOUDFLARE_API_TOKEN` is set, wrangler ignores the OAuth login; the tool prints a warning.
+
+### Requirements
+
+- Windows 10 / 11 (primary supported and verified platform; macOS / Linux code paths exist but are untested)
+- Rust 1.96+ and Cargo (verified with rustc 1.96 MSVC)
+- A working `wrangler` installation (provided by Node.js / npm)
+- `rc.exe` from the Windows SDK to embed the Windows icon
+
+### Build and test
+
+```powershell
+git clone https://github.com/ultrametis/wranglerswitch.git
+cd wranglerswitch
+
+cargo build --release                  # CLI -> target\release\wsw.exe
+cargo build --release -p wsw-gui       # desktop app -> target\release\wsw-gui.exe
+cargo test --workspace                 # unit tests + CLI integration tests (sandbox dir + fake token server)
+cargo clippy --workspace --all-targets
+```
+
+Install the CLI on `PATH`:
+
+```powershell
+cargo install --path crates/wsw-cli    # installs the `wsw` command
+```
+
+### Usage
+
+#### GUI
+
+1. Run `wsw-gui.exe`.
+2. Click **＋ 登录新账号** (Log in a new account) and finish OAuth in the browser; the profile is saved under the account e-mail.
+3. Use **切换** (Switch) on a card to change the current account, **刷新令牌** (Refresh token) to renew immediately, and **删除** (Delete) followed by **确认删除？** (Confirm delete) to remove a profile.
+4. Keep **自动保鲜（每 6 小时）** (Auto keep-fresh) checked to renew every profile at launch and every 6 hours.
+5. Headless check: `wsw-gui.exe --check` prints the backend `list --json` output.
+
+#### CLI
+
+```powershell
+# Log in multiple accounts (repeat as needed)
+wsw login
+wsw login
+
+# Inspect and switch
+wsw list
+wsw use frank@company.com
+wsw use 2
+
+# Renew tokens (all or one), and repair a rejected profile
+wsw refresh
+wsw refresh --json
+wsw login dead@example.com
+
+# Run one command as a profile, then restore the previous login
+wsw exec frank@company.com -- wrangler deploy
+```
+
+| Command | Description |
+| --- | --- |
+| `wsw` | Interactive account picker (↑/↓ move, Enter switch, number quick pick, `q` cancel) |
+| `wsw list` | List profiles with `*` on the active one, e-mail and token expiry (`--json` for machine output) |
+| `wsw use <name\|#>` | Switch to a profile; `--verify` / `-v` runs `wrangler whoami` afterwards |
+| `wsw refresh [name]` | Renew OAuth tokens (all or one); `--json` for machine output |
+| `wsw exec <name> -- <cmd> [args...]` | Run one command as that profile, then restore the previous login |
+| `wsw save [name]` | Save the current login as a profile (named by account e-mail when omitted) |
+| `wsw login [name]` | Run `wrangler login`, then save it (named by account e-mail) |
+| `wsw current` | Show the logged-in profile and e-mail |
+| `wsw rename <old> <new>` | Rename a profile |
+| `wsw delete <name\|#>` | Delete a profile (`-y` / `--yes` skips confirmation) |
+| `wsw logout` | Sync tokens back into the profile, then run `wrangler logout` (profiles are kept) |
+| `wsw path` | Show the credential file, profile directory and active marker paths |
+| `wsw version` / `wsw help` | Version / help |
+
+Exit codes: `0` success; `1` error or at least one failed profile in `refresh`; `exec` forwards the child's exit code; `Ctrl+C` in the picker exits with `130`. `refresh --json` prints a complete JSON report even when it exits `1`.
+
+### Project layout
+
+```text
+wranglerswitch/
+├─ Cargo.toml                workspace: shared version and dependencies
+├─ crates/
+│  ├─ wsw-core/              core logic (no UI dependency)
+│  │  └─ src/
+│  │     ├─ paths.rs         path resolution (XDG / APPDATA, matching wrangler)
+│  │     ├─ auth.rs          default.toml field parsing and single-field replacement
+│  │     ├─ store.rs         profile listing, meta.json, active-profile
+│  │     ├─ refresh.rs       OAuth refresh (ureq + rustls, 15s timeout)
+│  │     ├─ proc.rs          wrangler / external command spawning (cmd /C on Windows)
+│  │     ├─ ops.rs           list / use / save / login / delete / rename / exec…
+│  │     └─ util.rs          time formatting, name validation, whoami output parsing
+│  └─ wsw-cli/               the `wsw` command
+│     ├─ src/main.rs         argument parsing, coloured output, picker (crossterm)
+│     └─ tests/cli.rs        sandboxed integration tests (fake token server)
+├─ gui/                      `wsw-gui` desktop app (GPUI 0.2.2)
+│  ├─ src/main.rs            account cards, refresh / login / delete, 6h keep-fresh
+│  ├─ build.rs               embeds icon.ico and version resources
+│  ├─ assets/                icon.png / icon.ico / icon_32.rgba
+│  └─ tools/gen_icon.js      icon generator (only needed to regenerate icons)
+└─ README.md
+```
+
+### Tech stack and testing
+
+- **GPUI 0.2.2**: GPU-accelerated Rust desktop UI framework; the view state machine lives in `gui/src/main.rs`, and blocking work runs on the `background_executor`. Pinned to 0.2.2 because 0.3.0 relies on `trim_prefix_suffix`, still unstable on rustc 1.96.
+- **wsw-core**: `ureq` (rustls) for HTTPS refresh, `serde` / `serde_json` for metadata, `chrono` for timestamps; TOML credential files are edited with a byte-preserving hand-written field scanner.
+- **wsw-cli**: `crossterm` drives the raw-mode TUI menu and key handling.
+- **gui**: `winresource` embeds `icon.ico` (GPUI loads the window icon from exe resource id 1 on Windows automatically).
+- 15 tests (7 unit + 8 CLI integration) cover TOML parsing/replacement, e-mail detection, profile CRUD, refresh rotation and `.bak`, `invalid_grant` marking and repair, transient 5xx handling, and `exec` argument forwarding and restoration.

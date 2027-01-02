@@ -136,7 +136,7 @@ pub fn find_email(text: &str) -> Option<String> {
             }
         }
         if let Some(d) = dot {
-            if d > dom_start && dom_end - d - 1 >= 2 && chars[d + 1..dom_end].iter().all(|c| c.is_ascii_alphabetic()) {
+            if d > dom_start && dom_end - d > 2 && chars[d + 1..dom_end].iter().all(|c| c.is_ascii_alphabetic()) {
                 let s: String = chars[local_start..dom_end].iter().collect();
                 return Some(s);
             }

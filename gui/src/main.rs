@@ -226,7 +226,7 @@ impl WswApp {
                 } else if self
                     .data
                     .as_ref()
-                    .map_or(false, |d| !d.profiles.is_empty())
+                    .is_some_and(|d| !d.profiles.is_empty())
                 {
                     self.status = format!("自动保鲜失败：{e}");
                 }
@@ -288,9 +288,7 @@ impl WswApp {
                 cx.spawn(async move |this, cx| {
                     let res = cx
                         .background_executor()
-                        .spawn(async move {
-                            use_profile(&paths, &target).map(|_| ()).map_err(|e| e)
-                        })
+                        .spawn(async move { use_profile(&paths, &target).map(|_| ()) })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         this.busy.clear();
@@ -405,7 +403,6 @@ impl WswApp {
                             let mut ui = SilentUi;
                             wsw_core::delete_profile(&paths, &target, true, &mut ui)
                                 .map(|_| ())
-                                .map_err(|e| e)
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {

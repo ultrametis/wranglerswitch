@@ -643,7 +643,7 @@ fn interactive(paths: &Paths, p: &Palette) -> i32 {
         if Some(prof.name.as_str()) == data.active.as_deref() {
             initial = items.len();
         }
-        items.push(format!("{mark}{}{}{}", format!("{:<26}", prof.name), email, expiry));
+        items.push(format!("{mark}{:<26}{}{}", prof.name, email, expiry));
         kinds.push(Some(prof.name.clone()));
     }
     items.push(p.cyan("+ login a new account (wrangler login)"));
